@@ -18,9 +18,8 @@ export default function SecureGateway() {
   const [hasPasswordSet, setHasPasswordSet] = useState<boolean>(true);
   const [authError, setAuthError] = useState<string>("");
   const [statusMessage, setStatusMessage] = useState<string>("");
-  const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
   const [isEditingUrl, setIsEditingUrl] = useState<boolean>(false);
-  const [newUrlInput, setNewUrlInput] = useState<string>("");
+  const [editUrlInput, setEditUrlInput] = useState<string>(DEFAULT_URL);
 
   useEffect(() => {
     const envHash = process.env.NEXT_PUBLIC_MASTER_PASSWORD_HASH;
@@ -29,6 +28,10 @@ export default function SecureGateway() {
 
     if (storedUrl) {
       setTargetUrl(storedUrl);
+      setEditUrlInput(storedUrl);
+    } else {
+      setTargetUrl(DEFAULT_URL);
+      setEditUrlInput(DEFAULT_URL);
     }
 
     if (!envHash && !storedHash) {
@@ -38,54 +41,79 @@ export default function SecureGateway() {
     }
   }, []);
 
-  const handlePasswordSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const verifyPassword = async (): Promise<boolean> => {
     setAuthError("");
+    if (!passwordInput) {
+      setAuthError("Password cannot be empty.");
+      return false;
+    }
 
-    if (!passwordInput) return;
     const hash = await sha256(passwordInput);
-
     const envHash = process.env.NEXT_PUBLIC_MASTER_PASSWORD_HASH;
     const storedHash = localStorage.getItem("term_master_pwd_hash");
 
     if (!hasPasswordSet) {
-      // First time password setup
       localStorage.setItem("term_master_pwd_hash", hash);
       setHasPasswordSet(true);
-      setStatusMessage("Password initialized. Redirecting...");
-      setTimeout(() => {
-        window.location.href = targetUrl;
-      }, 500);
-      return;
+      return true;
     }
 
     const expectedHash = envHash || storedHash;
     if (hash === expectedHash) {
-      setIsAuthenticated(true);
-      setStatusMessage("Authenticated. Redirecting...");
-      setTimeout(() => {
-        window.location.href = targetUrl;
-      }, 400);
+      return true;
     } else {
       setAuthError("Login incorrect.");
       setPasswordInput("");
+      return false;
     }
   };
 
-  const handleSaveNewUrl = (e: React.FormEvent) => {
+  // Action 1: Authenticate and launch directly
+  const handleLaunch = async (e: React.FormEvent) => {
     e.preventDefault();
-    let url = newUrlInput.trim();
-    if (!url) return;
-    if (!url.startsWith("http://") && !url.startsWith("https://")) {
-      url = "https://" + url;
-    }
-    localStorage.setItem("term_redirect_url", url);
-    setTargetUrl(url);
-    setIsEditingUrl(false);
-    setStatusMessage("Target updated. Redirecting...");
+    const ok = await verifyPassword();
+    if (!ok) return;
+
+    setStatusMessage("Access granted. Launching...");
     setTimeout(() => {
-      window.location.href = url;
-    }, 400);
+      window.location.href = targetUrl;
+    }, 300);
+  };
+
+  // Action 2: Authenticate and open URL editor
+  const handleOpenEdit = async () => {
+    const ok = await verifyPassword();
+    if (!ok) return;
+
+    setEditUrlInput(targetUrl);
+    setIsEditingUrl(true);
+    setAuthError("");
+  };
+
+  // Save new URL directly into persistent storage
+  const handleSaveNewUrl = (andLaunch: boolean) => {
+    let cleanUrl = editUrlInput.trim();
+    if (!cleanUrl) return;
+
+    if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) {
+      cleanUrl = "https://" + cleanUrl;
+    }
+
+    // Persist permanently in browser storage
+    localStorage.setItem("term_redirect_url", cleanUrl);
+    setTargetUrl(cleanUrl);
+    setEditUrlInput(cleanUrl);
+
+    if (andLaunch) {
+      setStatusMessage("URL saved. Launching...");
+      setTimeout(() => {
+        window.location.href = cleanUrl;
+      }, 300);
+    } else {
+      setIsEditingUrl(false);
+      setStatusMessage("URL saved successfully.");
+      setTimeout(() => setStatusMessage(""), 2500);
+    }
   };
 
   return (
@@ -104,9 +132,8 @@ export default function SecureGateway() {
       }}
     >
       <div style={{ maxWidth: "480px", width: "100%" }}>
-        {/* Completely zero info leakage - looks like standard Linux tty login */}
         <p style={{ fontSize: "14px", marginBottom: "4px" }}>Linux 6.6.0-cloud-amd64 (tty1)</p>
-        <p style={{ color: "#666666", fontSize: "13px", marginBottom: "20px" }}>
+        <p style={{ color: "#666666", fontSize: "13px", marginBottom: "22px" }}>
           {hasPasswordSet ? "Gateway Access Control" : "First Time Setup"}
         </p>
 
@@ -123,9 +150,9 @@ export default function SecureGateway() {
         )}
 
         {!isEditingUrl ? (
-          <form onSubmit={handlePasswordSubmit} style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+          <form onSubmit={handleLaunch} style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
             <label style={{ fontSize: "14px" }}>
-              {hasPasswordSet ? "Password: " : "Set Master Password: "}
+              {hasPasswordSet ? "Password: " : "Create Master Password: "}
             </label>
             <input
               type="password"
@@ -144,53 +171,49 @@ export default function SecureGateway() {
               }}
             />
 
-            <button
-              type="submit"
-              style={{
-                background: "#00ff66",
-                color: "#000000",
-                fontWeight: "bold",
-                border: "none",
-                padding: "10px 18px",
-                fontFamily: "inherit",
-                cursor: "pointer",
-                marginTop: "6px",
-              }}
-            >
-              [ Authenticate ]
-            </button>
-
-            {/* Hidden config trigger only visible after entering password or authenticated */}
-            {isAuthenticated && (
+            <div style={{ display: "flex", gap: "10px", marginTop: "4px" }}>
               <button
-                type="button"
-                onClick={() => {
-                  setNewUrlInput(targetUrl);
-                  setIsEditingUrl(true);
-                }}
+                type="submit"
                 style={{
-                  background: "transparent",
-                  color: "#666666",
+                  flex: 1,
+                  background: "#00ff66",
+                  color: "#000000",
+                  fontWeight: "bold",
                   border: "none",
+                  padding: "10px 16px",
+                  fontFamily: "inherit",
+                  fontSize: "14px",
                   cursor: "pointer",
-                  fontSize: "12px",
-                  marginTop: "8px",
-                  textAlign: "left",
-                  textDecoration: "underline",
                 }}
               >
-                Change destination URL
+                [ ↵ Launch Terminal ]
               </button>
-            )}
+
+              <button
+                type="button"
+                onClick={handleOpenEdit}
+                style={{
+                  background: "transparent",
+                  color: "#888888",
+                  border: "1px solid #444444",
+                  padding: "10px 16px",
+                  fontFamily: "inherit",
+                  fontSize: "14px",
+                  cursor: "pointer",
+                }}
+              >
+                [ Edit URL ]
+              </button>
+            </div>
           </form>
         ) : (
-          <form onSubmit={handleSaveNewUrl} style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
-            <label style={{ fontSize: "14px" }}>New Target URL:</label>
+          <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
+            <label style={{ fontSize: "14px" }}>Direct Target URL:</label>
             <input
               type="text"
               autoFocus
-              value={newUrlInput}
-              onChange={(e) => setNewUrlInput(e.target.value)}
+              value={editUrlInput}
+              onChange={(e) => setEditUrlInput(e.target.value)}
               placeholder="https://..."
               style={{
                 background: "#0a0a0a",
@@ -202,21 +225,41 @@ export default function SecureGateway() {
                 outline: "none",
               }}
             />
+
             <div style={{ display: "flex", gap: "10px", marginTop: "6px" }}>
               <button
-                type="submit"
+                type="button"
+                onClick={() => handleSaveNewUrl(true)}
                 style={{
                   background: "#00ff66",
                   color: "#000000",
                   fontWeight: "bold",
                   border: "none",
-                  padding: "8px 16px",
+                  padding: "10px 16px",
                   fontFamily: "inherit",
+                  fontSize: "14px",
                   cursor: "pointer",
                 }}
               >
-                Save & Redirect
+                [ Save & Launch ]
               </button>
+
+              <button
+                type="button"
+                onClick={() => handleSaveNewUrl(false)}
+                style={{
+                  background: "transparent",
+                  color: "#00ff66",
+                  border: "1px solid #00ff66",
+                  padding: "10px 16px",
+                  fontFamily: "inherit",
+                  fontSize: "14px",
+                  cursor: "pointer",
+                }}
+              >
+                [ Save Only ]
+              </button>
+
               <button
                 type="button"
                 onClick={() => setIsEditingUrl(false)}
@@ -224,15 +267,16 @@ export default function SecureGateway() {
                   background: "transparent",
                   color: "#666",
                   border: "1px solid #333",
-                  padding: "8px 14px",
+                  padding: "10px 14px",
                   fontFamily: "inherit",
+                  fontSize: "14px",
                   cursor: "pointer",
                 }}
               >
                 Cancel
               </button>
             </div>
-          </form>
+          </div>
         )}
       </div>
     </main>
