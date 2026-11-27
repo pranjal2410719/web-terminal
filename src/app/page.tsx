@@ -10,6 +10,39 @@ async function sha256(str: string): Promise<string> {
     .join("");
 }
 
+// Normalize WebSocket URL (ensure wss:// and /ws endpoint for ttyd)
+function normalizeWsUrl(raw: string): string {
+  let url = raw.trim();
+  if (!url) return "";
+
+  // Convert http(s) to ws(s)
+  if (url.startsWith("https://")) {
+    url = "wss://" + url.substring(8);
+  } else if (url.startsWith("http://")) {
+    url = "ws://" + url.substring(7);
+  } else if (!url.startsWith("ws://") && !url.startsWith("wss://")) {
+    // Default to wss:// for secure pages
+    url = (typeof window !== "undefined" && window.location.protocol === "https:" ? "wss://" : "ws://") + url;
+  }
+
+  // Remove trailing slashes
+  url = url.replace(/\/+$/, "");
+
+  // If path is not already specified (e.g. domain only), append /ws for ttyd compatibility
+  try {
+    const parsed = new URL(url.replace(/^ws/, "http"));
+    if (parsed.pathname === "" || parsed.pathname === "/") {
+      url += "/ws";
+    }
+  } catch (e) {
+    if (!url.endsWith("/ws")) {
+      url += "/ws";
+    }
+  }
+
+  return url;
+}
+
 export default function TerminalPage() {
   const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
   const [hasPasswordSet, setHasPasswordSet] = useState<boolean>(true);
@@ -19,13 +52,14 @@ export default function TerminalPage() {
   const [authError, setAuthError] = useState<string>("");
   const [showConfig, setShowConfig] = useState<boolean>(false);
   const [statusMessage, setStatusMessage] = useState<string>("");
+  const [reconnectCount, setReconnectCount] = useState<number>(0);
 
   const terminalRef = useRef<HTMLDivElement | null>(null);
   const xtermInstance = useRef<any>(null);
   const fitAddonInstance = useRef<any>(null);
   const wsRef = useRef<WebSocket | null>(null);
 
-  // Check stored credentials and password on mount
+  // Check stored credentials on mount
   useEffect(() => {
     const envHash = process.env.NEXT_PUBLIC_MASTER_PASSWORD_HASH;
     const storedHash = localStorage.getItem("term_master_pwd_hash");
@@ -41,7 +75,6 @@ export default function TerminalPage() {
     }
   }, []);
 
-  // Handle password submission
   const handlePasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError("");
@@ -53,7 +86,6 @@ export default function TerminalPage() {
     const storedHash = localStorage.getItem("term_master_pwd_hash");
 
     if (!hasPasswordSet) {
-      // First time initialization
       localStorage.setItem("term_master_pwd_hash", hash);
       setHasPasswordSet(true);
       setIsAuthenticated(true);
@@ -76,17 +108,19 @@ export default function TerminalPage() {
   const handleSaveHost = (e: React.FormEvent) => {
     e.preventDefault();
     if (!inputHost.trim()) return;
-    const cleanHost = inputHost.trim();
+    const cleanHost = normalizeWsUrl(inputHost.trim());
     localStorage.setItem("term_vm_host", cleanHost);
     setVmHost(cleanHost);
+    setInputHost(cleanHost);
     setShowConfig(false);
   };
 
-  // Mount xterm once authenticated and VM host is configured
+  // Mount xterm & WebSocket
   useEffect(() => {
     if (!isAuthenticated || showConfig || !vmHost || !terminalRef.current) return;
 
     let isDisposed = false;
+    const normalizedTarget = normalizeWsUrl(vmHost);
 
     async function initTerminal() {
       const { Terminal } = await import("@xterm/xterm");
@@ -95,7 +129,6 @@ export default function TerminalPage() {
 
       if (isDisposed || !terminalRef.current) return;
 
-      // Clean previous instance if any
       if (xtermInstance.current) {
         xtermInstance.current.dispose();
       }
@@ -139,43 +172,39 @@ export default function TerminalPage() {
 
       try {
         fitAddon.fit();
-      } catch (err) {
-        // ignore initial render calculation
-      }
+      } catch (err) {}
 
       xtermInstance.current = term;
       fitAddonInstance.current = fitAddon;
 
-      term.writeln("\x1b[32m[OpenSSH Web Terminal Client v1.0]\x1b[0m");
-      term.writeln(`\x1b[33mConnecting to: ${vmHost}...\x1b[0m\r\n`);
+      term.writeln("\x1b[32m[OpenSSH Web Terminal v1.0]\x1b[0m");
+      term.writeln(`\x1b[33mConnecting to: ${normalizedTarget}...\x1b[0m\r\n`);
 
-      // WebSocket Connection
-      connectWebSocket(term, fitAddon);
+      connectWebSocket(term, fitAddon, normalizedTarget);
 
-      // Handle window resize
       const handleResize = () => {
         try {
           fitAddon.fit();
           if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-            wsRef.current.send(
-              JSON.stringify({
-                type: "resize",
-                cols: term.cols,
-                rows: term.rows,
-              })
-            );
+            // ttyd resize protocol: '1' + JSON
+            wsRef.current.send("1" + JSON.stringify({ columns: term.cols, rows: term.rows }));
           }
-        } catch (e) {
-          // ignore
-        }
+        } catch (e) {}
       };
 
       window.addEventListener("resize", handleResize);
 
-      // Terminal user input to WebSocket
+      // Keystrokes sent to WebSocket with ttyd opcode '0'
       const onDataDisposable = term.onData((data) => {
         if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-          wsRef.current.send(data);
+          // Opcode '0' is INPUT in ttyd protocol
+          wsRef.current.send("0" + data);
+        } else if (wsRef.current && wsRef.current.readyState === WebSocket.CLOSED) {
+          // If Enter is pressed while disconnected, trigger reconnect
+          if (data === "\r" || data === "\n") {
+            term.writeln("\x1b[33m[Attempting reconnection...]\x1b[0m");
+            setReconnectCount((prev) => prev + 1);
+          }
         }
       });
 
@@ -185,14 +214,15 @@ export default function TerminalPage() {
       };
     }
 
-    function connectWebSocket(term: any, fitAddon: any) {
+    function connectWebSocket(term: any, fitAddon: any, targetUrl: string) {
       if (wsRef.current) {
         wsRef.current.close();
       }
 
       let socket: WebSocket;
       try {
-        socket = new WebSocket(vmHost);
+        // ttyd strictly expects subprotocol 'tty'
+        socket = new WebSocket(targetUrl, ["tty"]);
         socket.binaryType = "arraybuffer";
         wsRef.current = socket;
       } catch (err: any) {
@@ -201,49 +231,52 @@ export default function TerminalPage() {
       }
 
       socket.onopen = () => {
-        term.writeln("\x1b[32m[Connected to VM bridge]\x1b[0m\r\n");
+        term.writeln("\x1b[32m[Connected to VM session]\x1b[0m\r\n");
         setStatusMessage("CONNECTED");
+
         try {
           fitAddon.fit();
-          socket.send(
-            JSON.stringify({
-              type: "resize",
-              cols: term.cols,
-              rows: term.rows,
-            })
-          );
-        } catch (err) {
-          // ignore
-        }
+          // Handshake initial auth token for ttyd
+          socket.send(JSON.stringify({ AuthToken: "" }));
+          // Send terminal dimensions to ttyd
+          socket.send("1" + JSON.stringify({ columns: term.cols, rows: term.rows }));
+        } catch (err) {}
       };
 
       socket.onmessage = (event) => {
         if (typeof event.data === "string") {
-          // Check for JSON control messages
-          if (event.data.startsWith("{") && event.data.endsWith("}")) {
-            try {
-              const parsed = JSON.parse(event.data);
-              if (parsed.type === "stdout") {
-                term.write(parsed.data);
-                return;
-              }
-            } catch (e) {
-              // Not JSON control, write raw
-            }
+          const cmd = event.data[0];
+          const payload = event.data.slice(1);
+
+          if (cmd === "0") {
+            // '0' = Terminal stdout
+            term.write(payload);
+          } else if (cmd === "1") {
+            // '1' = Set window title
+            if (payload) document.title = payload;
+          } else {
+            // Fallback for standard non-ttyd bridges
+            term.write(event.data);
           }
-          term.write(event.data);
         } else if (event.data instanceof ArrayBuffer) {
           const uint8 = new Uint8Array(event.data);
-          term.write(uint8);
+          const cmd = uint8[0];
+          // ASCII 48 is '0'
+          if (cmd === 48) {
+            term.write(uint8.subarray(1));
+          } else {
+            term.write(uint8);
+          }
         }
       };
 
       socket.onerror = () => {
         term.writeln("\r\n\x1b[31m[WebSocket Connection Error]\x1b[0m");
+        term.writeln("\x1b[90mEnsure your VM cloudflared tunnel is running and listening on port 8443.\x1b[0m");
       };
 
-      socket.onclose = () => {
-        term.writeln("\r\n\x1b[33m[Connection closed by remote host. Press Enter to reconnect]\x1b[0m\r\n");
+      socket.onclose = (event) => {
+        term.writeln(`\r\n\x1b[33m[Connection closed (code: ${event.code}). Press Enter to reconnect]\x1b[0m\r\n`);
         setStatusMessage("DISCONNECTED");
       };
     }
@@ -259,9 +292,8 @@ export default function TerminalPage() {
         xtermInstance.current.dispose();
       }
     };
-  }, [isAuthenticated, showConfig, vmHost]);
+  }, [isAuthenticated, showConfig, vmHost, reconnectCount]);
 
-  // Screen 1: Master Password Lock Screen (Pure Terminal Aesthetic)
   if (!isAuthenticated) {
     return (
       <main style={{ padding: "32px", height: "100vh", display: "flex", flexDirection: "column", justifyContent: "center", alignItems: "flex-start" }}>
@@ -319,24 +351,23 @@ export default function TerminalPage() {
     );
   }
 
-  // Screen 2: VM Host Configuration (if host not set or explicitly modifying)
   if (showConfig || !vmHost) {
     return (
       <main style={{ padding: "32px", height: "100vh", display: "flex", flexDirection: "column", justifyContent: "center", alignItems: "flex-start" }}>
         <div style={{ maxWidth: "560px", width: "100%", margin: "0 auto", color: "#00ff66" }}>
           <p style={{ marginBottom: "8px" }}>OpenSSH Target Configuration</p>
           <p style={{ color: "#888888", marginBottom: "20px" }}>
-            Enter your VM WebSocket bridge URL (e.g. wss://your-vm.domain.com or ws://YOUR_IP:8443)
+            Enter your VM Cloudflare Tunnel domain (e.g. wss://xxxx.trycloudflare.com or https://xxxx.trycloudflare.com)
           </p>
 
           <form onSubmit={handleSaveHost} style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
-            <label style={{ fontSize: "14px" }}>VM Bridge WebSocket URL:</label>
+            <label style={{ fontSize: "14px" }}>VM Tunnel URL:</label>
             <input
               type="text"
               autoFocus
               value={inputHost}
               onChange={(e) => setInputHost(e.target.value)}
-              placeholder="wss://your-vm-domain.com"
+              placeholder="wss://your-subdomain.trycloudflare.com"
               style={{
                 background: "#0a0a0a",
                 border: "1px solid #00ff66",
@@ -386,10 +417,8 @@ export default function TerminalPage() {
     );
   }
 
-  // Screen 3: Pure Full-Screen Terminal
   return (
     <div style={{ width: "100vw", height: "100vh", position: "relative", overflow: "hidden", background: "#000000" }}>
-      {/* Top micro-bar: Minimalist status, no clutter */}
       <div
         style={{
           position: "absolute",
@@ -422,7 +451,6 @@ export default function TerminalPage() {
         </button>
       </div>
 
-      {/* Raw xterm container taking 100% of the viewport */}
       <div ref={terminalRef} className="terminal-container" />
     </div>
   );
